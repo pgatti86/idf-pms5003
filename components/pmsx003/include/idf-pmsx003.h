@@ -14,6 +14,7 @@ typedef struct {
     bool enabled;
 	bool periodic;
 	int periodic_sec_interval;
+	uint8_t samples;
 	pm_data_callback_f callback;
 	uint8_t set_pin;
 	uint8_t reset_pin;

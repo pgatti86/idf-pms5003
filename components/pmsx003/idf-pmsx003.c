@@ -1,4 +1,5 @@
 #include "idf-pmsx003.h"
+#include "pmsx-median.h"
 
 #include "driver/uart.h"
 #include "driver/gpio.h"
@@ -19,6 +20,8 @@
 #define PMS_WAIT_DATA_DELAY  1000
 
 #define PMS_READ_TIMEOUT_MS  5000
+
+#define PMS_FRAME_INTERVAL_MS  2500
 
 #define PMS_FRAME_HEADER_1 0x42
 
@@ -43,7 +46,9 @@ static esp_err_t pmsx_schedule_periodic_read(pmsx003_config_t *config);
 
 static void pmsx_data_read_task();
 
-static esp_err_t pms_uart_read(pmsx003_config_t *config, uint8_t *data);
+static esp_err_t pms_read_measurement(pmsx003_config_t *config);
+
+static bool pms_uart_read_frame(pmsx003_config_t *config, uint8_t *data, int64_t deadline);
 
 static bool is_pmsx_frame_valid(uint8_t *data, int data_len);
 
@@ -140,8 +145,6 @@ static esp_err_t pmsx_schedule_periodic_read(pmsx003_config_t *config) {
 }
 
 static void pmsx_data_read_task(pmsx003_config_t* config) {
-    
-    uint8_t data[PMS_FRAME_LEN];
 
     bool is_periodic = config->periodic;
 
@@ -152,7 +155,7 @@ static void pmsx_data_read_task(pmsx003_config_t* config) {
         vTaskDelay(PMS_WAIT_DATA_DELAY / portTICK_PERIOD_MS);
         
         if (config->enabled) {
-            esp_err_t result_code = pms_uart_read(config, data);
+            esp_err_t result_code = pms_read_measurement(config);
             if (result_code != ESP_OK) {
                 gpio_set_level(config->reset_pin, PMS_PIN_VALUE_LOW);
                 vTaskDelay(PMS_RESET_SENSOR_DELAY / portTICK_PERIOD_MS);
@@ -174,14 +177,59 @@ static void pmsx_data_read_task(pmsx003_config_t* config) {
 }
 
 /*
- * The sensor streams frames on its own (one every ~1-2.3 s), so after a flush the
- * buffer can be empty or start in the middle of a frame. Resync on the 0x42 0x4D
- * header and keep trying until a valid frame arrives or the timeout expires.
+ * One measurement: reads up to config->samples consecutive frames and calls the callback once with their field by
+ * field median, so a single noisy frame does not become the value sent. With fewer frames than requested (but at
+ * least one) it uses the ones it has.
  */
-static esp_err_t pms_uart_read(pmsx003_config_t *config, uint8_t *data) {
+static esp_err_t pms_read_measurement(pmsx003_config_t *config) {
+
+    int samples = config->samples < 1 ? 1 : config->samples;
+    if (samples > PMSX_MAX_SAMPLES) {
+        samples = PMSX_MAX_SAMPLES;
+    }
+
+    pm_data_t frames[PMSX_MAX_SAMPLES];
+    uint8_t data[PMS_FRAME_LEN];
+    int count = 0;
+    const int64_t deadline = esp_timer_get_time() +
+        ((int64_t) PMS_READ_TIMEOUT_MS + (int64_t) (samples - 1) * PMS_FRAME_INTERVAL_MS) * 1000;
+
+    while (count < samples && pms_uart_read_frame(config, data, deadline)) {
+        frames[count++] = decode_pm_data(data, config->indoor);
+    }
+
+    if (count == 0) {
+        ESP_LOGW(TAG, "no valid frame received");
+        return ESP_FAIL;
+    }
+    if (count < samples) {
+        ESP_LOGW(TAG, "only %d of %d frames received, using them", count, samples);
+    }
+
+    pm_data_t pm = pmsx_median_pm_data(frames, count);
+    pm.sensor_id = config->sensor_id;
+
+    uint16_t pm2_5_min = frames[0].pm2_5, pm2_5_max = frames[0].pm2_5;
+    for (int i = 1; i < count; i++) {
+        if (frames[i].pm2_5 < pm2_5_min) pm2_5_min = frames[i].pm2_5;
+        if (frames[i].pm2_5 > pm2_5_max) pm2_5_max = frames[i].pm2_5;
+    }
+    ESP_LOGI(TAG, "%d frames, pm2.5 median %d (%d..%d)", count, pm.pm2_5, pm2_5_min, pm2_5_max);
+
+    if (config->callback) {
+        config->callback(&pm);
+    }
+    return ESP_OK;
+}
+
+/*
+ * Reads one valid frame. The sensor streams frames on its own (one every ~1-2.3 s), so after a flush the buffer can
+ * be empty or start in the middle of a frame: resync on the 0x42 0x4D header and keep trying until a valid frame
+ * arrives (true) or the deadline passes (false).
+ */
+static bool pms_uart_read_frame(pmsx003_config_t *config, uint8_t *data, int64_t deadline) {
 
     const TickType_t byte_timeout = 100 / portTICK_PERIOD_MS;
-    const int64_t deadline = esp_timer_get_time() + (int64_t) PMS_READ_TIMEOUT_MS * 1000;
 
     while (esp_timer_get_time() < deadline) {
         uint8_t byte;
@@ -198,19 +246,13 @@ static esp_err_t pms_uart_read(pmsx003_config_t *config, uint8_t *data) {
 
         int body_len = uart_read_bytes(config->uart_port, data + 2, PMS_FRAME_LEN - 2, byte_timeout);
         if (body_len == PMS_FRAME_LEN - 2 && is_pmsx_frame_valid(data, PMS_FRAME_LEN)) {
-            pm_data_t pm = decode_pm_data(data, config->indoor);
-            pm.sensor_id = config->sensor_id;
-            if (config->callback) {
-                config->callback(&pm);
-            }
-            return ESP_OK;
+            return true;
         }
 
         ESP_LOGW(TAG, "invalid frame, waiting for the next one");
     }
 
-    ESP_LOGW(TAG, "no valid frame received within %d ms", PMS_READ_TIMEOUT_MS);
-    return ESP_FAIL;
+    return false;
 }
 
 static bool is_pmsx_frame_valid(uint8_t *data, int data_len) {

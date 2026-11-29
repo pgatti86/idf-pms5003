@@ -38,6 +38,7 @@ pmsx003_config_t pms_conf = {
     .enabled = true,
     .periodic = true,
     .periodic_sec_interval = 300, // every five minutes
+    .samples = 9, // median of 9 frames
     .callback = &pms_callback,
     .set_pin = CONFIG_SET_GPIO,
     .reset_pin = CONFIG_RESET_GPIO,
@@ -57,5 +58,6 @@ About the pmsx003_config_t config structure:
 - enabled: when set to true the sensor data will be read.
 - periodic: true for periodic read. If set to false the sensor data will be read one time only.
 - periodic_sec_interval: defines how often the sensor will be read in seconds. Min value is 35 (the sensor needs 30 seconds to return reliable results).
+- samples: frames read for each measurement (at most 15). The callback receives their field by field median, so a single noisy frame is left out. 0 or 1 reads one frame. The sensor sends a frame every ~1-2.3 s, so a measurement lasts about 30 s + samples x 2.3 s (with 9 about 50 s): keep periodic_sec_interval above it.
 
 
